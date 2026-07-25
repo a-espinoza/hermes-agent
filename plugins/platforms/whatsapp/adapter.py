@@ -16,6 +16,8 @@ with different backends via a bridge pattern.
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import platform
@@ -265,6 +267,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin
 from gateway.whatsapp_identity import to_whatsapp_jid
+from plugins.platforms.whatsapp.coach_relay import (
+    CoachInboundRelay,
+    load_coach_inbound_settings,
+)
 from gateway.platforms.base import (
     BasePlatformAdapter,
     MessageEvent,
@@ -441,6 +447,17 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         )
         self._pending_text_batches: Dict[str, MessageEvent] = {}
         self._pending_text_batch_tasks: Dict[str, asyncio.Task] = {}
+
+        # Dedicated COACH group interception. The exact group and shared secret
+        # are loaded from owner-only files; when configured, every event from
+        # that group is consumed before normal Hermes dispatch, even if the
+        # event is ineligible or the upstream relay is unavailable.
+        coach_settings = load_coach_inbound_settings(config.extra)
+        self._coach_inbound: Optional[CoachInboundRelay] = (
+            CoachInboundRelay(coach_settings) if coach_settings else None
+        )
+        self._coach_inbound_lock = asyncio.Lock()
+        self._coach_inbound_tasks: set[asyncio.Task] = set()
 
     def _coerce_float_extra(self, key: str, default: float) -> float:
         """Read a float from ``config.extra``, guarding against bad/non-finite values.
@@ -819,6 +836,17 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             except (asyncio.CancelledError, Exception):
                 pass
         self._poll_task = None
+
+        # Stop COACH forwards before closing the shared HTTP session. Any
+        # upstream retry after a restart uses the same WhatsApp message ID, so
+        # COACH's external_id dedupe prevents a second engine turn.
+        coach_task_set = getattr(self, "_coach_inbound_tasks", set())
+        coach_tasks = list(coach_task_set)
+        for task in coach_tasks:
+            task.cancel()
+        if coach_tasks:
+            await asyncio.gather(*coach_tasks, return_exceptions=True)
+        coach_task_set.clear()
 
         # Close the persistent HTTP session
         if self._http_session and not self._http_session.closed:
@@ -1231,7 +1259,146 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             logger.debug("Could not get WhatsApp chat info for %s: %s", chat_id, e)
         
         return {"name": chat_id, "type": "dm"}
-    
+
+    @staticmethod
+    async def _read_coach_json_response(response, *, limit: int = 256 * 1024) -> Any:
+        raw = await response.content.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("COACH response exceeded size limit")
+        return json.loads(raw.decode("utf-8"))
+
+    @staticmethod
+    def _coach_external_fingerprint(message_id: str) -> str:
+        return hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:12]
+
+    def _coach_task_done(self, task: asyncio.Task) -> None:
+        self._coach_inbound_tasks.discard(task)
+        if task.cancelled():
+            return
+        try:
+            error = task.exception()
+        except asyncio.CancelledError:
+            return
+        if error is not None:
+            logger.error("[%s] COACH inbound task failed: %s", self.name, type(error).__name__)
+
+    def _schedule_coach_inbound(self, data: Dict[str, Any]) -> None:
+        task = asyncio.create_task(self._handle_coach_inbound(dict(data)))
+        self._coach_inbound_tasks.add(task)
+        task.add_done_callback(self._coach_task_done)
+
+    async def _handle_coach_inbound(self, data: Dict[str, Any]) -> None:
+        """Forward one accepted COACH-group text without normal agent dispatch."""
+        relay = self._coach_inbound
+        session = self._http_session
+        if relay is None or session is None:
+            return
+
+        async with self._coach_inbound_lock:
+            payload, reason = relay.prepare(
+                data,
+                sender_allowed=lambda sender: self._matches_whatsapp_allowlist(
+                    sender, self._allow_from
+                ),
+            )
+            if payload is None:
+                logger.info("[%s] COACH group event consumed reason=%s", self.name, reason)
+                return
+
+            external_id = payload["external_id"]
+            external_fp = self._coach_external_fingerprint(external_id)
+            try:
+                import aiohttp
+
+                timeout = aiohttp.ClientTimeout(
+                    total=relay.settings.timeout_seconds,
+                    connect=10,
+                    sock_connect=10,
+                    sock_read=relay.settings.timeout_seconds,
+                )
+                async with session.post(
+                    relay.settings.endpoint,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {relay.settings.shared_secret}",
+                    },
+                    timeout=timeout,
+                ) as response:
+                    status = response.status
+                    response_payload = await self._read_coach_json_response(response)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[%s] COACH inbound timed out external_id_fingerprint=%s; not retrying",
+                    self.name,
+                    external_fp,
+                )
+                return
+            except Exception as exc:
+                logger.warning(
+                    "[%s] COACH inbound transport failure external_id_fingerprint=%s error=%s; not retrying",
+                    self.name,
+                    external_fp,
+                    type(exc).__name__,
+                )
+                return
+
+            if status != 200:
+                logger.warning(
+                    "[%s] COACH inbound rejected status=%s external_id_fingerprint=%s",
+                    self.name,
+                    status,
+                    external_fp,
+                )
+                return
+
+            reply = relay.reply_text(status, response_payload)
+            if reply is None:
+                duplicate = isinstance(response_payload, dict) and response_payload.get("duplicate") is True
+                logger.info(
+                    "[%s] COACH inbound 200 consumed external_id_fingerprint=%s duplicate=%s no_reply=true",
+                    self.name,
+                    external_fp,
+                    duplicate,
+                )
+                return
+
+            sent = await self._send_coach_reply_verbatim(reply)
+            logger.info(
+                "[%s] COACH round trip external_id_fingerprint=%s status=200 reply_sent=%s",
+                self.name,
+                external_fp,
+                sent,
+            )
+
+    async def _send_coach_reply_verbatim(self, text: str) -> bool:
+        """Send COACH's response without Hermes markdown conversion or agent routing."""
+        relay = self._coach_inbound
+        session = self._http_session
+        if relay is None or session is None or not text:
+            return False
+        try:
+            import aiohttp
+
+            async with session.post(
+                f"http://127.0.0.1:{self._bridge_port}/send",
+                json={"chatId": relay.settings.group_jid, "message": text},
+                timeout=aiohttp.ClientTimeout(total=65),
+            ) as response:
+                if response.status != 200:
+                    return False
+                payload = await self._read_coach_json_response(response)
+        except Exception as exc:
+            logger.warning("[%s] COACH WhatsApp reply failed: %s", self.name, type(exc).__name__)
+            return False
+
+        if not isinstance(payload, dict):
+            return False
+        message_ids = list(payload.get("messageIds") or ())
+        if payload.get("messageId"):
+            message_ids.append(payload["messageId"])
+        relay.remember_sent_message_ids(message_ids)
+        return bool(message_ids)
+
     async def _poll_messages(self) -> None:
         """Poll the bridge for incoming messages."""
         import aiohttp
@@ -1251,6 +1418,12 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                     if resp.status == 200:
                         messages = await resp.json()
                         for msg_data in messages:
+                            if (
+                                self._coach_inbound is not None
+                                and self._coach_inbound.matches_group(msg_data)
+                            ):
+                                self._schedule_coach_inbound(msg_data)
+                                continue
                             event = await self._build_message_event(msg_data)
                             if event:
                                 if event.message_type == MessageType.TEXT:

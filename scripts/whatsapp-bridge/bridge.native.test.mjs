@@ -97,6 +97,7 @@ import {
   assert.equal(event.quotedRemoteJid, '15551234567@s.whatsapp.net');
   assert.equal(event.quotedText, 'approve deploy?');
   assert.equal(event.hasQuotedMessage, true);
+  assert.equal(event.fromMe, false);
   assert.equal(event.body, 'approved');
   console.log('  ✓ inbound quoted metadata includes quoted text');
 }

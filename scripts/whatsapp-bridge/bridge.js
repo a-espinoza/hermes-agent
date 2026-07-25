@@ -543,9 +543,19 @@ async function startSocket() {
         messageKeys: Object.keys(msg.message || {}),
       });
 
-      // Handle fromMe messages based on mode
+      // Handle fromMe messages based on mode. Always suppress IDs returned by
+      // our own /send endpoints before any group/owner handling so COACH replies
+      // can never loop back into the inbound relay.
       let fromOwner = false;
       if (msg.key.fromMe) {
+        if (recentlySentIds.has(msg.key.id)) {
+          emitDebugEvent({
+            stage: 'ignored',
+            reason: 'recently_sent_echo',
+            chatId: redactWhatsAppId(chatId),
+          });
+          continue;
+        }
         if (isGroup || chatId.includes('status')) {
           emitDebugEvent({
             stage: 'ignored',
