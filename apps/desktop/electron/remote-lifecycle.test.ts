@@ -876,37 +876,40 @@ done
   }
 })
 
-test.skipIf(process.platform === 'win32')('update mutex expands a tilde home without creating quoted path segments', async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'hermes-update-mutex-path-'))
-  const remoteHome = path.join(directory, 'remote home')
-  const hermesPath = path.join(directory, 'hermes')
-  const logPath = path.join(directory, 'spawn.log')
+test.skipIf(process.platform === 'win32')(
+  'update mutex expands a tilde home without creating quoted path segments',
+  async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'hermes-update-mutex-path-'))
+    const remoteHome = path.join(directory, 'remote home')
+    const hermesPath = path.join(directory, 'hermes')
+    const logPath = path.join(directory, 'spawn.log')
 
-  try {
-    await writeFile(hermesPath, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+    try {
+      await writeFile(hermesPath, '#!/bin/sh\nexit 0\n', { mode: 0o700 })
 
-    const command = buildSpawnCommand(hermesPath, '', {
-      hermesHome: '~/.hermes',
-      logPath
-    })
+      const command = buildSpawnCommand(hermesPath, '', {
+        hermesHome: '~/.hermes',
+        logPath
+      })
 
-    await exec(command, {
-      shell: '/bin/bash',
-      cwd: directory,
-      env: { ...process.env, HOME: remoteHome }
-    })
+      await exec(command, {
+        shell: '/bin/bash',
+        cwd: directory,
+        env: { ...process.env, HOME: remoteHome }
+      })
 
-    const expectedMutex = path.join(remoteHome, '.hermes', '.hermes-update-in-progress.mutex')
-    assert.equal((await stat(expectedMutex)).isFile(), true)
-    assert.deepEqual(
-      (await readdir(directory)).filter(name => name.startsWith("'") || name.startsWith('"')),
-      [],
-      'mutex setup must not create a top-level directory from literal shell quotes'
-    )
-  } finally {
-    await rm(directory, { recursive: true, force: true })
+      const expectedMutex = path.join(remoteHome, '.hermes', '.hermes-update-in-progress.mutex')
+      assert.equal((await stat(expectedMutex)).isFile(), true)
+      assert.deepEqual(
+        (await readdir(directory)).filter(name => name.startsWith("'") || name.startsWith('"')),
+        [],
+        'mutex setup must not create a top-level directory from literal shell quotes'
+      )
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
   }
-})
+)
 
 test('spawnRemoteDashboard returns exact ownership artifacts', async () => {
   const ssh = fakeSsh([
